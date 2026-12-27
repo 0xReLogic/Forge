@@ -12,6 +12,14 @@ Reads and validates configuration files. Supports both basic and advanced format
 - Validate structure and required fields
 - Convert to internal data structures
 
+The parser also accepts an initial GitHub Actions workflow subset: jobs become
+stages, `needs` becomes stage dependencies, and `run` steps use the mapped
+`runs-on` Docker image. The initial action support is limited to
+`actions/checkout@v4`, which uses the already-mounted local workspace;
+workflow/job/step `env`, action `with` inputs, and basic `if` expressions are
+converted into FORGE step configuration. Conditions are limited to boolean
+literals and simple environment-variable predicates/comparisons.
+
 ### 2. Orchestrator
 Manages pipeline execution, including dependencies and parallelism.
 
@@ -47,7 +55,15 @@ Manages directory caching to speed up builds.
 - Copy files to/from cache location
 - Manage cached directory restore/save during step execution
 
-### 6. Secret Manager
+### 6. Artifact Manager
+Transfers configured files and directories between steps and stages, and stores uploaded artifacts with each run.
+
+**Responsibilities:**
+- Upload files and directories from the workspace
+- Download artifacts before a step or stage executes
+- Record artifact checksums and paths in the run manifest
+
+### 7. Secret Manager
 Securely manages secrets.
 
 **Responsibilities:**
@@ -56,7 +72,7 @@ Securely manages secrets.
 - Ensure secrets are not logged
 - Validate secret availability
 
-### 7. Interactive Terminal UI Dashboard (TUI)
+### 8. Interactive Terminal UI Dashboard (TUI)
 Provides a rich, interactive real-time dashboard displaying execution duration, stage/step status trees, and step log buffers.
 
 **Responsibilities:**
@@ -73,6 +89,8 @@ src/
 ├── main.rs          # CLI entry point (parses arguments and runs the runner)
 ├── lib.rs           # Public library module declarations
 ├── config/          # Configuration parsing and validation
+│   └── mod.rs
+├── artifacts/       # Artifact upload, download, and run manifest support
 │   └── mod.rs
 ├── docker/          # Docker client integration (Bollard wrapper)
 │   └── mod.rs
@@ -114,6 +132,8 @@ Parser & Validator
     ↓
 Orchestrator (builds execution graph)
     ↓
+Artifact Manager (restore downloads)
+    ↓
 Cache Manager (restore cached dirs)
     ↓
 Docker Client (create containers)
@@ -123,6 +143,8 @@ Executor (run steps/stages)
 Logger (stream output)
     ↓
 Cache Manager (save to cache)
+    ↓
+Artifact Manager (upload configured artifacts)
     ↓
 Result Collector (PipelineResult / StageResult / StepResult)
     ↓
@@ -152,5 +174,5 @@ Output Formatter (human / json / junit) + process::exit(ExitCode)
 
 - **Secrets**: Secret values are not printed by FORGE in verbose environment listings (they are masked), but they can still be exposed if user commands echo them
 - **Container Isolation**: Each step runs in isolated container
-- **Resource Limits**: Future support for CPU/memory limits
+- **Resource Limits**: Per-step CPU and memory cgroup limits, network policies, read-only mounts, and capability controls
 - **Volume Mounting**: The host project directory is mounted into containers at `/workspace`

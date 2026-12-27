@@ -13,6 +13,34 @@ forge validate
 forge run
 ```
 
+## GitHub Actions Workflows
+
+FORGE can read a GitHub Actions workflow directly and convert its jobs into pipeline stages:
+
+```yaml
+jobs:
+  build:
+    runs-on: docker://rust:1.91-slim # FORGE-local image override
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test
+```
+
+Run it with:
+
+```bash
+forge run --file .github/workflows/ci.yml
+```
+
+The initial compatibility subset supports `runs-on`, `steps`, `run`, `uses`
+(`actions/checkout@v4`), `env`, action `with` inputs, `needs`, and basic
+`if` expressions.
+
+`runs-on` maps to a base Docker image, not a full GitHub-hosted runner image;
+the image must contain the tools used by `run` steps. See the
+[Configuration Reference](configuration.md) for supported mappings and current
+limitations.
+
 ## Workspace Mount
 
 FORGE mounts the current directory into containers at `/workspace`.
@@ -214,8 +242,8 @@ forge run --verbose
 
 ### Testing Before CI/CD Push
 ```bash
-# Run the same pipeline locally before pushing to GitHub/GitLab
-forge run --file .github/workflows/forge.yaml
+# Run a GitHub Actions workflow locally before pushing
+forge run --file .github/workflows/ci.yml
 ```
 
 ### Debug Mode

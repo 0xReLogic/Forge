@@ -1,6 +1,6 @@
 # Configuration Reference
 
-FORGE uses YAML format for pipeline configuration. Two formats are supported:
+FORGE uses YAML format for pipeline configuration. Three formats are supported:
 
 ## Basic Format
 
@@ -50,6 +50,35 @@ secrets:
   - name: API_TOKEN
     env_var: FORGE_API_TOKEN
 ```
+
+## GitHub Actions Workflow Subset
+
+FORGE can read a workflow file directly:
+
+```bash
+forge run --file .github/workflows/ci.yml
+```
+
+The initial subset converts job IDs into stages and supports `needs`,
+`runs-on`, `run` steps, workflow/job/step `env`, basic `if` expressions, and
+`actions/checkout@v4`. Environment values are merged from workflow to job to
+step, with the more specific scope taking precedence.
+
+`runs-on: ubuntu-latest` maps to the `ubuntu:24.04` Docker image; explicit
+Ubuntu 20.04, 22.04, and 24.04 labels map to their corresponding Ubuntu images.
+These are base Docker images, not GitHub-hosted runner images, so tools such as
+Cargo must be available in the selected image. FORGE also accepts
+`runs-on: docker://<image>` to select a local Docker image; this is a FORGE
+extension, not GitHub Actions syntax. Self-hosted runner labels are rejected
+because they cannot be mapped reliably to a local image.
+
+The local workspace is mounted at `/workspace`, so `actions/checkout` is a
+no-op: it does not fetch a remote repository or change the current checkout.
+Other actions, matrices, workflow artifacts, and services are not supported
+yet. `with` inputs are converted to `INPUT_*` environment variables, but
+arbitrary action code is not executed. `if` supports boolean literals and
+simple `env.*` predicates and comparisons; GitHub event contexts and
+status-function semantics are not fully modeled.
 
 ## Configuration Properties
 

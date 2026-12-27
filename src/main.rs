@@ -17,8 +17,8 @@ use chrono::Utc;
 use clap::{Parser, Subcommand};
 use colored::*;
 use config::{
-    FilterTarget, Stage, apply_filter, read_forge_config, validate_execution_control,
-    validate_parallel_stages, validate_security,
+    FilterTarget, Stage, apply_filter, evaluate_github_if, read_forge_config,
+    validate_execution_control, validate_parallel_stages, validate_security,
 };
 use logger::Timer;
 use output::{write_human_summary, write_json, write_junit};
@@ -483,6 +483,7 @@ async fn forge_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     depends_on: vec![],
                     continue_on_error: false,
                     artifacts: None,
+                    if_condition: None,
                 });
             }
 
@@ -653,6 +654,13 @@ async fn forge_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                             let stage = stage_map.get(stage_name).unwrap();
                             monitor.on_stage_start(&stage.name, stage.parallel);
 
+                            if let Some(condition) = &stage.if_condition
+                                && !evaluate_github_if(condition, &HashMap::new())
+                            {
+                                monitor.on_stage_complete(&stage.name, true);
+                                continue;
+                            }
+
                             let stage_res = if stage.parallel {
                                 let (res, _) = run_stage_parallel(
                                     &docker,
@@ -668,6 +676,11 @@ async fn forge_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                             } else {
                                 let mut res = Ok(());
                                 for step in &stage.steps {
+                                    if let Some(condition) = &step.if_condition
+                                        && !evaluate_github_if(condition, &step.env)
+                                    {
+                                        continue;
+                                    }
                                     let (step_res, _) = run_command_in_container(
                                         &docker,
                                         step,
@@ -768,6 +781,13 @@ async fn forge_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 _ = async {
                     for stage_name in &execution_order {
                         let stage = stage_map.get(stage_name).unwrap();
+
+                        if let Some(condition) = &stage.if_condition
+                            && !evaluate_github_if(condition, &HashMap::new())
+                        {
+                            stage_results.push(StageResult::skipped(&stage.name, stage.parallel));
+                            continue;
+                        }
 
                         let has_failed_dep = stage
                             .depends_on
@@ -1143,6 +1163,13 @@ async fn run_sequential_stage_with_results(
         } else {
             &step.name
         };
+
+        if let Some(condition) = &step.if_condition
+            && !evaluate_github_if(condition, &step.env)
+        {
+            step_results.push(StepResult::skipped(step_name));
+            continue;
+        }
 
         let (res, attempts) = run_command_in_container(
             docker,

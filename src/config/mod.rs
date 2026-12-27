@@ -256,7 +256,20 @@ pub struct Step {
     pub name: String,
 
     /// Command to run inside the container
+    #[serde(default)]
     pub command: String,
+
+    /// GitHub Actions action reference (`uses:`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uses: Option<String>,
+
+    /// GitHub Actions action inputs (`with:`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<HashMap<String, String>>,
+
+    /// GitHub Actions condition for this step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_condition: Option<String>,
 
     #[serde(default)]
     pub image: String,
@@ -331,6 +344,10 @@ pub struct Stage {
 
     /// Steps in this stage
     pub steps: Vec<Step>,
+
+    /// GitHub Actions condition for this job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_condition: Option<String>,
 
     #[serde(default)]
     pub parallel: bool,
@@ -407,6 +424,277 @@ impl Default for ForgeConfig {
     }
 }
 
+fn github_scalar(value: &serde_yaml::Value) -> Option<String> {
+    match value {
+        serde_yaml::Value::String(v) => Some(v.clone()),
+        serde_yaml::Value::Bool(v) => Some(v.to_string()),
+        serde_yaml::Value::Number(v) => Some(v.to_string()),
+        _ => None,
+    }
+}
+
+fn github_string_list(value: Option<&serde_yaml::Value>) -> Result<Vec<String>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    match value {
+        serde_yaml::Value::String(v) => Ok(vec![v.clone()]),
+        serde_yaml::Value::Sequence(values) => values
+            .iter()
+            .map(|v| {
+                github_scalar(v)
+                    .ok_or_else(|| "expected a string in needs/runs-on list".to_string())
+            })
+            .collect(),
+        _ => Err("expected a string or list".to_string()),
+    }
+}
+
+fn github_map(value: Option<&serde_yaml::Value>) -> Result<HashMap<String, String>, String> {
+    let mut result = HashMap::new();
+    let Some(value) = value else {
+        return Ok(result);
+    };
+    let mapping = value
+        .as_mapping()
+        .ok_or_else(|| "expected a YAML mapping".to_string())?;
+    for (key, value) in mapping {
+        let key = key
+            .as_str()
+            .ok_or_else(|| "environment/action key must be a string".to_string())?;
+        let value = github_scalar(value)
+            .ok_or_else(|| format!("invalid value for environment/action key '{key}'"))?;
+        result.insert(key.to_string(), value);
+    }
+    Ok(result)
+}
+
+fn github_runs_on(value: Option<&serde_yaml::Value>) -> Result<String, String> {
+    let labels = github_string_list(value)?;
+    let label = labels
+        .first()
+        .ok_or_else(|| "runs-on must not be empty".to_string())?;
+    match label.as_str() {
+        "ubuntu-latest" => Ok("ubuntu:24.04".to_string()),
+        "ubuntu-24.04" => Ok("ubuntu:24.04".to_string()),
+        "ubuntu-22.04" => Ok("ubuntu:22.04".to_string()),
+        "ubuntu-20.04" => Ok("ubuntu:20.04".to_string()),
+        "ubuntu" => Ok("ubuntu:24.04".to_string()),
+        other if other.starts_with("docker://") => Ok(other["docker://".len()..].to_string()),
+        other => Err(format!("unsupported runs-on label '{other}'")),
+    }
+}
+
+pub fn evaluate_github_if(condition: &str, env: &HashMap<String, String>) -> bool {
+    let expression = condition
+        .trim()
+        .strip_prefix("${{")
+        .and_then(|v| v.strip_suffix("}}"))
+        .unwrap_or(condition.trim())
+        .trim();
+
+    if let Some(expression) = expression.strip_prefix('!') {
+        return !evaluate_github_if(expression, env);
+    }
+    if expression.eq_ignore_ascii_case("always()") || expression.eq_ignore_ascii_case("success()") {
+        return true;
+    }
+    if expression.eq_ignore_ascii_case("failure()")
+        || expression.eq_ignore_ascii_case("cancelled()")
+    {
+        return false;
+    }
+    if let Some((left, right)) = expression.split_once("==") {
+        let resolve = |value: &str| {
+            let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
+            if let Some(name) = value.strip_prefix("env.") {
+                env.get(name).cloned().unwrap_or_default()
+            } else if value == "github.workspace" {
+                "/workspace".to_string()
+            } else {
+                value.to_string()
+            }
+        };
+        return resolve(left).eq_ignore_ascii_case(&resolve(right));
+    }
+    if let Some((left, right)) = expression.split_once("!=") {
+        let resolve = |value: &str| {
+            let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
+            if let Some(name) = value.strip_prefix("env.") {
+                env.get(name).cloned().unwrap_or_default()
+            } else if value == "github.workspace" {
+                "/workspace".to_string()
+            } else {
+                value.to_string()
+            }
+        };
+        return !resolve(left).eq_ignore_ascii_case(&resolve(right));
+    }
+    if let Some(name) = expression.strip_prefix("env.") {
+        return env
+            .get(name)
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    }
+    match expression.to_ascii_lowercase().as_str() {
+        "true" => true,
+        "false" => false,
+        _ => false,
+    }
+}
+
+pub fn substitute_github_expressions(input: &str, env: &HashMap<String, String>) -> String {
+    let mut output = input.to_string();
+    let mut search_from = 0;
+    while let Some(relative_start) = output[search_from..].find("${{") {
+        let start = search_from + relative_start;
+        let Some(relative_end) = output[start..].find("}}") else {
+            break;
+        };
+        let end = start + relative_end + 2;
+        let expression = output[start + 3..end - 2].trim();
+        let replacement = if let Some(name) = expression.strip_prefix("env.") {
+            env.get(name).cloned().unwrap_or_default()
+        } else if expression == "github.workspace" || expression == "github.action_path" {
+            "/workspace".to_string()
+        } else {
+            String::new()
+        };
+        output.replace_range(start..end, &replacement);
+        search_from = start + replacement.len();
+    }
+    output
+}
+
+pub fn parse_github_workflow(value: &serde_yaml::Value) -> Result<ForgeConfig, String> {
+    let root = value
+        .as_mapping()
+        .ok_or_else(|| "workflow root must be a YAML mapping".to_string())?;
+    let jobs_key = serde_yaml::Value::String("jobs".to_string());
+    let jobs = root
+        .get(&jobs_key)
+        .and_then(serde_yaml::Value::as_mapping)
+        .ok_or_else(|| "workflow must contain a 'jobs' mapping".to_string())?;
+    let workflow_env = github_map(root.get(serde_yaml::Value::String("env".to_string())))?;
+
+    let mut stages = Vec::new();
+    for (job_key, job_value) in jobs {
+        let job_id = job_key
+            .as_str()
+            .ok_or_else(|| "job id must be a string".to_string())?;
+        let job = job_value
+            .as_mapping()
+            .ok_or_else(|| format!("job '{job_id}' must be a YAML mapping"))?;
+        let get = |key: &str| job.get(serde_yaml::Value::String(key.to_string()));
+
+        let runs_on = github_runs_on(get("runs-on"))?;
+        let needs = github_string_list(get("needs"))?;
+        let job_env = github_map(get("env"))?;
+        let mut job_condition_env = workflow_env.clone();
+        job_condition_env.extend(job_env.clone());
+        let if_condition = get("if")
+            .and_then(github_scalar)
+            .map(|condition| evaluate_github_if(&condition, &job_condition_env).to_string());
+        let steps = get("steps")
+            .and_then(serde_yaml::Value::as_sequence)
+            .ok_or_else(|| format!("job '{job_id}' must contain a 'steps' sequence"))?;
+
+        let mut converted_steps = Vec::new();
+        for (index, step_value) in steps.iter().enumerate() {
+            let step = step_value.as_mapping().ok_or_else(|| {
+                format!("step #{} in job '{job_id}' must be a mapping", index + 1)
+            })?;
+            let step_get = |key: &str| step.get(serde_yaml::Value::String(key.to_string()));
+            let name = step_get("name").and_then(github_scalar).unwrap_or_default();
+            let run = step_get("run").and_then(github_scalar);
+            let uses = step_get("uses").and_then(github_scalar);
+            let with = github_map(step_get("with"))?;
+            let step_env = github_map(step_get("env"))?;
+            let if_condition = step_get("if").and_then(github_scalar);
+            let continue_on_error = step_get("continue-on-error")
+                .and_then(github_scalar)
+                .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+
+            let mut env = workflow_env.clone();
+            env.extend(job_env.clone());
+            env.extend(step_env);
+
+            let (command, image, working_dir) = if let Some(run) = run {
+                let run = substitute_github_expressions(&run, &env);
+                (run, runs_on.clone(), String::new())
+            } else if let Some(uses) = uses.as_deref() {
+                if !uses.starts_with("actions/checkout@") {
+                    return Err(format!(
+                        "unsupported action '{uses}' in job '{job_id}' (only actions/checkout is currently supported)"
+                    ));
+                }
+                let working_dir = with
+                    .get("path")
+                    .filter(|path| !path.starts_with('/') && !path.contains(".."))
+                    .map(|path| format!("/workspace/{path}"))
+                    .unwrap_or_default();
+                for (key, value) in &with {
+                    let input_key = format!(
+                        "INPUT_{}",
+                        key.chars()
+                            .map(|c| if c.is_ascii_alphanumeric() {
+                                c.to_ascii_uppercase()
+                            } else {
+                                '_'
+                            })
+                            .collect::<String>()
+                    );
+                    env.insert(input_key, value.clone());
+                }
+                (":".to_string(), runs_on.clone(), working_dir)
+            } else {
+                return Err(format!(
+                    "step #{} in job '{job_id}' must contain 'run' or 'uses'",
+                    index + 1
+                ));
+            };
+
+            converted_steps.push(Step {
+                name,
+                command,
+                uses,
+                with: (!with.is_empty()).then_some(with),
+                if_condition,
+                image,
+                working_dir,
+                env,
+                depends_on: Vec::new(),
+                timeout: None,
+                retries: None,
+                retry_delay: None,
+                continue_on_error,
+                artifacts: None,
+                resources: ResourceLimits::default(),
+                security: SecurityConfig::default(),
+                secrets: None,
+            });
+        }
+
+        stages.push(Stage {
+            name: job_id.to_string(),
+            steps: converted_steps,
+            if_condition,
+            parallel: false,
+            depends_on: needs,
+            continue_on_error: false,
+            artifacts: None,
+        });
+    }
+
+    Ok(ForgeConfig {
+        version: "1.6-github-actions".to_string(),
+        fail_fast: true,
+        stages,
+        steps: Vec::new(),
+        cache: CacheConfig::default(),
+        secrets: Vec::new(),
+    })
+}
+
 pub fn read_forge_config(
     path: &Path,
 ) -> Result<ForgeConfig, Box<dyn std::error::Error + Send + Sync>> {
@@ -434,7 +722,7 @@ pub fn read_forge_config(
         ))
     })?;
 
-    let config: ForgeConfig = serde_yaml::from_str(&contents).map_err(|e| {
+    let value: serde_yaml::Value = serde_yaml::from_str(&contents).map_err(|e| {
         Box::new(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
@@ -445,6 +733,29 @@ pub fn read_forge_config(
             ),
         ))
     })?;
+
+    let is_github_workflow = value
+        .as_mapping()
+        .is_some_and(|mapping| mapping.contains_key(serde_yaml::Value::String("jobs".to_string())));
+
+    let config: ForgeConfig = if is_github_workflow {
+        parse_github_workflow(&value).map_err(|e| {
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "Invalid GitHub Actions workflow in '{}': {e}",
+                    path.display()
+                ),
+            )) as Box<dyn std::error::Error + Send + Sync>
+        })?
+    } else {
+        serde_yaml::from_value(value).map_err(|e| {
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Invalid YAML configuration in '{}': {}", path.display(), e),
+            )) as Box<dyn std::error::Error + Send + Sync>
+        })?
+    };
     Ok(config)
 }
 
@@ -1148,6 +1459,9 @@ stages:
                 steps: vec![Step {
                     name: "unit".to_string(),
                     command: "cargo test".to_string(),
+                    uses: None,
+                    with: None,
+                    if_condition: None,
                     image: "".to_string(),
                     working_dir: "".to_string(),
                     env: HashMap::new(),
@@ -1161,6 +1475,7 @@ stages:
                     security: SecurityConfig::default(),
                     secrets: None,
                 }],
+                if_condition: None,
                 parallel: false,
                 depends_on: vec![],
                 continue_on_error: false,
@@ -1171,5 +1486,101 @@ stages:
             secrets: vec![],
         };
         assert!(validate_execution_control(&config).is_err());
+    }
+
+    #[test]
+    fn test_parse_github_actions_workflow() {
+        let yaml = r#"
+env:
+  RUST_VERSION: "1.91"
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    if: "${{ env.RUN_JOB }}"
+    env:
+      CARGO_TERM_COLOR: always
+      RUN_JOB: "true"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Test
+        if: "${{ env.RUN_TESTS }}"
+        env:
+          RUN_TESTS: "true"
+        run: cargo test
+  publish:
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - run: echo "published"
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflow.yml");
+        std::fs::write(&path, yaml).unwrap();
+        let config = read_forge_config(&path).unwrap();
+
+        assert_eq!(config.version, "1.6-github-actions");
+        assert_eq!(config.stages.len(), 2);
+        assert_eq!(config.stages[0].name, "build");
+        assert_eq!(config.stages[0].if_condition.as_deref(), Some("true"));
+        assert_eq!(config.stages[0].steps[0].image, "ubuntu:24.04");
+        assert_eq!(
+            config.stages[0].steps[0].uses.as_deref(),
+            Some("actions/checkout@v4")
+        );
+        assert_eq!(
+            config.stages[0].steps[0].env.get("RUST_VERSION").unwrap(),
+            "1.91"
+        );
+        assert_eq!(
+            config.stages[0].steps[0]
+                .with
+                .as_ref()
+                .unwrap()
+                .get("fetch-depth")
+                .unwrap(),
+            "1"
+        );
+        assert_eq!(config.stages[1].name, "publish");
+        assert_eq!(config.stages[1].depends_on, vec!["build"]);
+        assert_eq!(config.stages[1].steps[0].image, "ubuntu:22.04");
+    }
+
+    #[test]
+    fn test_github_if_conditions_and_expression_substitution() {
+        let env = HashMap::from([
+            ("RUN_TESTS".to_string(), "true".to_string()),
+            ("RUST_VERSION".to_string(), "1.91".to_string()),
+        ]);
+
+        assert!(evaluate_github_if("${{ env.RUN_TESTS }}", &env));
+        assert!(evaluate_github_if(
+            "${{ env.RUST_VERSION == '1.91' }}",
+            &env
+        ));
+        assert!(!evaluate_github_if(
+            "${{ env.RUST_VERSION != '1.91' }}",
+            &env
+        ));
+        assert_eq!(
+            substitute_github_expressions("cargo +${{ env.RUST_VERSION }} test", &env),
+            "cargo +1.91 test"
+        );
+    }
+
+    #[test]
+    fn test_github_workflow_rejects_self_hosted_runner() {
+        let yaml = r#"
+jobs:
+  build:
+    runs-on: self-hosted
+    steps:
+      - run: echo build
+"#;
+        let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        let error = parse_github_workflow(&value).unwrap_err();
+        assert!(error.contains("unsupported runs-on label 'self-hosted'"));
     }
 }

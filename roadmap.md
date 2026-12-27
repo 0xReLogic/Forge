@@ -113,6 +113,16 @@ Delivered in `v1.5.0`:
 
 The goal is to let developers run their existing GitHub Actions workflows locally before pushing. Not full compatibility from day one — a useful subset first, expanded over time.
 
+Initial support delivered:
+
+- Direct parsing of workflow `jobs`
+- `runs-on` labels mapped to local Docker images
+- `run` and `actions/checkout@v4` steps
+- Workflow/job/step `env`
+- Action `with` inputs parsed as `INPUT_*` environment variables; arbitrary action code is not executed
+- Job `needs` dependencies
+- Basic `if` conditions and `${{ env.* }}` expressions
+
 Starting with:
 
 ```yaml
@@ -124,9 +134,16 @@ jobs:
       - run: cargo test
 ```
 
-Then progressively supporting `env`, `with`, `needs`, `if`, `matrix`, `artifacts`, and `services`.
+The `ubuntu-latest` mapping uses a base Ubuntu Docker image, not the full
+GitHub-hosted toolchain image. Use FORGE's `runs-on: docker://<image>` extension
+when a workflow needs a specific preinstalled toolchain; see
+[Configuration Reference](docs/configuration.md).
 
-This turns "similar to GitHub Actions" into "runs GitHub Actions workflows locally."
+Next compatibility work expands runner/action behavior and adds workflow
+`matrix`, artifacts, and service containers (see v1.7).
+
+This provides an initial local workflow subset; it is not full GitHub Actions
+runtime compatibility.
 
 ---
 

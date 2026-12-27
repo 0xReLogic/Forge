@@ -336,6 +336,7 @@ fn test_fail_fast_false_independent_stage_dependency_logic() {
     let _stage_a = Stage {
         name: "A".into(),
         steps: vec![],
+        if_condition: None,
         parallel: false,
         depends_on: vec![],
         continue_on_error: false,
@@ -344,6 +345,7 @@ fn test_fail_fast_false_independent_stage_dependency_logic() {
     let stage_b = Stage {
         name: "B".into(),
         steps: vec![],
+        if_condition: None,
         parallel: false,
         depends_on: vec!["A".into()],
         continue_on_error: false,
@@ -352,6 +354,7 @@ fn test_fail_fast_false_independent_stage_dependency_logic() {
     let stage_c = Stage {
         name: "C".into(),
         steps: vec![],
+        if_condition: None,
         parallel: false,
         depends_on: vec![],
         continue_on_error: false,

@@ -41,6 +41,7 @@ FORGE is a lightweight local CI/CD tool built with Rust that allows you to run a
 ## Features
 
 - Run CI/CD pipelines from simple YAML files
+- Run an initial subset of GitHub Actions workflows locally (jobs, `run` steps, `needs`, `env`, basic `if`, and local-workspace checkout)
 - Isolation using Docker containers
 - Support for various Docker images
 - Real-time log streaming with colors (parallel stages buffer logs and print in definition order)
